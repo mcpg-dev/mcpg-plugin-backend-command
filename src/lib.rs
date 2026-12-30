@@ -224,12 +224,14 @@ impl BackendPlugin for CommandBackendPlugin {
         for (i, tmpl) in profile.arg_templates.iter().enumerate() {
             match tmpl.resolve(&expr_ctx) {
                 Ok(v) => resolved_args.push(v),
-                Err(e) if profile.result == ResultFormat::ToolResult => {
-                    return Ok(tool_error_response(format!(
-                        "command arg[{i}] expression failed: {e}"
-                    )));
-                }
                 Err(e) => {
+                    tracing::warn!(tool = %tool_name, profile = backend_name, field = %format!("args[{i}]"), error = %e, "an expression of the configuration failed");
+                    if profile.result == ResultFormat::ToolResult {
+                        return Ok(tool_error_response(format!(
+                            "command arg[{i}] expression failed: {e}"
+                        )));
+                    }
+                    let message = format!("evaluating command arg[{i}] expression: {e}");
                     let envelope = build_command_envelope(
                         &tool_name,
                         backend_name,
@@ -238,8 +240,8 @@ impl BackendPlugin for CommandBackendPlugin {
                         None,
                         None,
                         None,
-                        &[],
-                        Some(&format!("evaluating command arg[{i}] expression: {e}")),
+                        &[command_expression_error(&message)],
+                        Some(&message),
                     );
                     return Ok(envelope_response(envelope));
                 }
@@ -729,6 +731,17 @@ fn command_execution_error(error: &str) -> DownstreamCommandError {
     }
 }
 
+fn command_expression_error(message: &str) -> DownstreamCommandError {
+    DownstreamCommandError {
+        kind: "invalid_arguments".to_owned(),
+        code: "mcpg.downstream_command.invalid_arguments".to_owned(),
+        message: message.to_owned(),
+        retryable: false,
+        suggested_action: "correct_the_tool_arguments".to_owned(),
+        details: serde_json::json!({}),
+    }
+}
+
 /// Build the command structured-content envelope. Carries the process
 /// outcome plus the shared `downstreamError` slot (first error) +
 /// `downstreamErrors` (all) the gateway reads for `is_error`.
@@ -817,6 +830,36 @@ mod tests {
             .await
             .expect_err("empty command rejected");
         assert!(matches!(err, BackendError::InvalidSpec { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_failed_argument_expression_is_an_error_without_its_source() {
+        let plugin = CommandBackendPlugin::new();
+        let spec = serde_json::json!({
+            "command": "/nonexistent/program",
+            "args": ["${'in-the-source' + arguments.who}"],
+        });
+        plugin
+            .register_profile("c", &spec, mcpg_plugin_protocol::noop_backend_host())
+            .await
+            .expect("register");
+        for (args, want) in [
+            (serde_json::json!({}), "the argument 'who' is missing"),
+            (
+                serde_json::json!({"who": 1}),
+                "it does not accept the type of an argument or another value",
+            ),
+        ] {
+            let resp = plugin.execute("c", req(args)).await.expect("execute");
+            let text = String::from_utf8(resp.payload).unwrap();
+            assert!(!text.contains("in-the-source"), "{text}");
+            let env: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                env["error"],
+                format!("evaluating command arg[0] expression: {want}")
+            );
+            assert_eq!(env["downstreamErrors"][0]["kind"], "invalid_arguments");
+        }
     }
 
     #[tokio::test]
